@@ -5,12 +5,10 @@ on:
   pull_request:
     branches: [master]
     paths:
-      - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
   push:
     branches: [master]
     paths:
-      - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
 
 permissions: {}
@@ -23,7 +21,7 @@ jobs:
   amd64-builder-canary:
     # Public, isolated runner pool only. This job has no secrets or write token.
     runs-on: public-dind-runners
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -46,42 +44,64 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build the amd64 Teleport release
+      - name: Inspect Docker daemon
         run: |
           set -euo pipefail
-          metrics="$RUNNER_TEMP/teleport-canary-metrics.tsv"
-          stop_sampler() { kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; }
-          trap stop_sampler EXIT
-          (
+          docker info
+      - name: Check buildbox registry reachability
+        env:
+          DOCKER_BUILDKIT: "1"
+          BUILDKIT_PROGRESS: plain
+        run: |
+          set -euo pipefail
+          set -x
+          image=$(make -C build.assets --no-print-directory show-buildbox-base-image)
+          echo "Pre-pulling upstream buildbox image: $image"
+          docker pull "$image"
+      - name: Build CentOS release buildbox images
+        env:
+          DOCKER_BUILDKIT: "1"
+          BUILDKIT_PROGRESS: plain
+        run: |
+          set -euo pipefail
+          set -x
+          sampler_pid=
+          stop_sampler() { if [ -n "${sampler_pid:-}" ]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi; }
+          sample_resources() {
             while :; do
-              stamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-              current=unknown
-              peak=unknown
-              [ ! -r /sys/fs/cgroup/memory.current ] || current=$(cat /sys/fs/cgroup/memory.current)
-              [ ! -r /sys/fs/cgroup/memory.peak ] || peak=$(cat /sys/fs/cgroup/memory.peak)
-              free_bytes=$(df -PB1 "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')
-              printf '%s\t%s\t%s\t%s\n' "$stamp" "$current" "$peak" "$free_bytes" >> "$metrics"
-              sleep 2
+              echo "=== runner resource sample $(date -u +'%Y-%m-%dT%H:%M:%SZ') ==="
+              free -h
+              df -h "$GITHUB_WORKSPACE"
+              if [ -r /sys/fs/cgroup/memory.current ]; then printf 'cgroup memory.current: '; cat /sys/fs/cgroup/memory.current; fi
+              if [ -r /sys/fs/cgroup/memory.peak ]; then printf 'cgroup memory.peak: '; cat /sys/fs/cgroup/memory.peak; fi
+              ps -eo pid,comm,%cpu,%mem,rss --sort=-rss | sed -n '1,8p'
+              sleep 60
             done
-          ) &
-          sampler_pid=$!
+          }
+          trap stop_sampler EXIT
+          sample_resources & sampler_pid=$!
+          make -C build.assets build-centos7-assets
+          make -C build.assets buildbox-centos7 buildbox-node
+      - name: Build the amd64 Teleport release
+        env:
+          DOCKER_BUILDKIT: "1"
+          BUILDKIT_PROGRESS: plain
+        run: |
+          set -euo pipefail
+          set -x
+          sampler_pid=
+          stop_sampler() { if [ -n "${sampler_pid:-}" ]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi; }
+          sample_resources() {
+            while :; do
+              echo "=== runner resource sample $(date -u +'%Y-%m-%dT%H:%M:%SZ') ==="
+              free -h
+              df -h "$GITHUB_WORKSPACE"
+              if [ -r /sys/fs/cgroup/memory.current ]; then printf 'cgroup memory.current: '; cat /sys/fs/cgroup/memory.current; fi
+              if [ -r /sys/fs/cgroup/memory.peak ]; then printf 'cgroup memory.peak: '; cat /sys/fs/cgroup/memory.peak; fi
+              ps -eo pid,comm,%cpu,%mem,rss --sort=-rss | sed -n '1,8p'
+              sleep 60
+            done
+          }
+          trap stop_sampler EXIT
+          sample_resources & sampler_pid=$!
           make -C build.assets release-amd64
-          stop_sampler
-          trap - EXIT
-          python3 - "$metrics" <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import sys
-
-          rows = [line.rstrip().split("\t") for line in open(sys.argv[1]) if line.strip()]
-          print("\nPeak resource samples (cgroup memory.current / memory.peak; minimum free workspace disk):")
-          if not rows:
-              raise SystemExit("no resource samples collected")
-          numeric = lambda value: int(value) if value.isdigit() else None
-          currents = [numeric(row[1]) for row in rows]
-          peaks = [numeric(row[2]) for row in rows]
-          disks = [numeric(row[3]) for row in rows]
-          print("- Peak sampled memory.current: " + (f"{max(v for v in currents if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in currents) else "unavailable"))
-          print("- Peak cgroup memory.peak: " + (f"{max(v for v in peaks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in peaks) else "unavailable"))
-          print("- Minimum free workspace disk: " + (f"{min(v for v in disks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in disks) else "unavailable"))
-          print(f"- Samples: {len(rows)} (2 second interval)")
-          print("- Detailed samples: `teleport-canary-metrics.tsv` in the workflow runner temp directory")
-          PY
