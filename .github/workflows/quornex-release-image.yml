@@ -1,6 +1,7 @@
 name: Quornex release image
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [master]
     paths:
@@ -23,8 +24,9 @@ jobs:
     # This job builds untrusted source on a self-hosted runner. Limit it to PRs
     # from a branch in this repository; external forks never reach dind-runners.
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: dind-runners
     timeout-minutes: 90
     permissions:
