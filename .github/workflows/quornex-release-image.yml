@@ -21,13 +21,8 @@ concurrency:
 
 jobs:
   amd64-builder-canary:
-    # This job builds untrusted source on a self-hosted runner. Limit it to PRs
-    # from a branch in this repository; external forks never reach dind-runners.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: dind-runners
+    # Public, isolated runner pool only. This job has no secrets or write token.
+    runs-on: public-dind-runners
     timeout-minutes: 90
     permissions:
       contents: read
@@ -51,7 +46,7 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build the amd64 Teleport builder stage without cache
+      - name: Build the amd64 Teleport release
         run: |
           set -euo pipefail
           metrics="$RUNNER_TEMP/teleport-canary-metrics.tsv"
@@ -70,11 +65,7 @@ jobs:
             done
           ) &
           sampler_pid=$!
-          source_date_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
-          docker buildx build --no-cache --platform linux/amd64 --target builder \
-            --build-arg TELEPORT_ARCH=amd64 \
-            --build-arg "SOURCE_DATE_EPOCH=$source_date_epoch" \
-            --progress=plain -f tekton/Dockerfile .
+          make -C build.assets release-amd64
           stop_sampler
           trap - EXIT
           python3 - "$metrics" <<'PY' >> "$GITHUB_STEP_SUMMARY"
