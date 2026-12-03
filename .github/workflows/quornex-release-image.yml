@@ -2,12 +2,12 @@ name: Quornex release image
 
 on:
   pull_request:
-    branches: [dev]
+    branches: [master]
     paths:
       - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
   push:
-    branches: [dev]
+    branches: [master]
     paths:
       - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
