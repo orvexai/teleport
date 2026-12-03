@@ -147,6 +147,7 @@ jobs:
           trap stop_sampler EXIT
           sample_resources & sampler_pid=$!
           skip_buildbox_makefile="$RUNNER_TEMP/skip-pinned-buildbox-builds.mk"
+          make_shim="$RUNNER_TEMP/quornex-make"
           cat > "$skip_buildbox_makefile" <<MAKE
           include \$(CURDIR)/Makefile
           .RECIPEPREFIX := >
@@ -155,8 +156,12 @@ jobs:
           buildbox-centos7 buildbox-node:
           > @echo "Using preverified pinned buildbox image: \$@"
           MAKE
-          make_command="make -f $skip_buildbox_makefile"
-          make -C build.assets -f "$skip_buildbox_makefile" MAKE="$make_command" \
+          cat > "$make_shim" <<SH
+          #!/bin/sh
+          exec /usr/bin/make -f "$skip_buildbox_makefile" "\$@"
+          SH
+          chmod +x "$make_shim"
+          make -C build.assets -f "$skip_buildbox_makefile" MAKE="$make_shim" \
             BUILDBOX="$BUILDBOX_BASE_LOCAL" \
             BUILDBOX_CENTOS7="$BUILDBOX_CENTOS7_LOCAL" \
             BUILDBOX_CENTOS7_ASSETS="$BUILDBOX_CENTOS7_ASSETS_LOCAL" \
