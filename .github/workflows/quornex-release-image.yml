@@ -17,6 +17,11 @@ concurrency:
   group: quornex-teleport-image-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
+env:
+  TELEPORT_BUILDBOX_BASE_PIN: ghcr.io/gravitational/teleport-buildbox:teleport19@sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b
+  TELEPORT_BUILDBOX_CENTOS7_PIN: ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64@sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf
+  TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN: ghcr.io/gravitational/teleport-buildbox-centos7-assets:teleport19-amd64@sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390
+
 jobs:
   amd64-builder-canary:
     # Public, isolated runner pool only. This job has no secrets or write token.
@@ -48,16 +53,23 @@ jobs:
         run: |
           set -euo pipefail
           docker info
-      - name: Check buildbox registry reachability
-        env:
-          DOCKER_BUILDKIT: "1"
-          BUILDKIT_PROGRESS: plain
+      - name: Pull digest-pinned upstream buildboxes
         run: |
           set -euo pipefail
           set -x
-          image=$(make -C build.assets --no-print-directory show-buildbox-base-image)
-          echo "Pre-pulling upstream buildbox image: $image"
-          docker pull "$image"
+          docker pull "$TELEPORT_BUILDBOX_BASE_PIN"
+          docker pull "$TELEPORT_BUILDBOX_CENTOS7_PIN"
+          docker pull "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN"
+          docker tag "$TELEPORT_BUILDBOX_CENTOS7_PIN" ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64
+          {
+            echo '### Digest-pinned upstream buildbox inputs'
+            echo
+            echo '| Image | Digest |'
+            echo '|---|---|'
+            echo '| teleport-buildbox:teleport19 | sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b |'
+            echo '| teleport-buildbox-centos7:teleport19-amd64 | sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf |'
+            echo '| teleport-buildbox-centos7-assets:teleport19-amd64 | sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390 |'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build CentOS release buildbox images
         env:
           DOCKER_BUILDKIT: "1"
@@ -80,8 +92,9 @@ jobs:
           }
           trap stop_sampler EXIT
           sample_resources & sampler_pid=$!
-          make -C build.assets build-centos7-assets
-          make -C build.assets buildbox-centos7 buildbox-node
+          # Reuse the published, digest-pinned CentOS assets. Avoid rebuilding
+          # the slow CentOS 7 yum groupinstall in build-centos7-assets.
+          make -C build.assets BUILDBOX_CENTOS7_ASSETS="$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" buildbox-centos7 buildbox-node
       - name: Build the amd64 Teleport release
         env:
           DOCKER_BUILDKIT: "1"
@@ -104,4 +117,4 @@ jobs:
           }
           trap stop_sampler EXIT
           sample_resources & sampler_pid=$!
-          make -C build.assets release-amd64
+          make -C build.assets BUILDBOX_CENTOS7_ASSETS="$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" release-amd64
