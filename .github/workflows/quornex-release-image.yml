@@ -21,6 +21,10 @@ env:
   TELEPORT_BUILDBOX_BASE_PIN: ghcr.io/gravitational/teleport-buildbox:teleport19@sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b
   TELEPORT_BUILDBOX_CENTOS7_PIN: ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64@sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf
   TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN: ghcr.io/gravitational/teleport-buildbox-centos7-assets:teleport19-amd64@sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390
+  BUILDBOX_BASE_LOCAL: ghcr.io/gravitational/teleport-buildbox:teleport19
+  BUILDBOX_CENTOS7_LOCAL: ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64
+  BUILDBOX_CENTOS7_ASSETS_LOCAL: ghcr.io/gravitational/teleport-buildbox-centos7-assets:teleport19-amd64
+  BUILDBOX_NODE_LOCAL: ghcr.io/gravitational/teleport-buildbox-node:teleport19-amd64
 
 jobs:
   amd64-builder-canary:
@@ -84,41 +88,40 @@ jobs:
           docker pull "$TELEPORT_BUILDBOX_BASE_PIN"
           docker pull "$TELEPORT_BUILDBOX_CENTOS7_PIN"
           docker pull "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN"
-          docker tag "$TELEPORT_BUILDBOX_CENTOS7_PIN" ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64
+          docker tag "$TELEPORT_BUILDBOX_BASE_PIN" "$BUILDBOX_BASE_LOCAL"
+          docker tag "$TELEPORT_BUILDBOX_CENTOS7_PIN" "$BUILDBOX_CENTOS7_LOCAL"
+          docker tag "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" "$BUILDBOX_CENTOS7_ASSETS_LOCAL"
+          # The pinned general buildbox includes Node and pnpm, which webassets
+          # needs; alias it to the Makefile's architecture-specific node name.
+          docker tag "$TELEPORT_BUILDBOX_BASE_PIN" "$BUILDBOX_NODE_LOCAL"
           {
             echo '### Digest-pinned upstream buildbox inputs'
             echo
-            echo '| Image | Digest |'
+            echo '| Makefile image name | Pulled pin |'
             echo '|---|---|'
             echo '| teleport-buildbox:teleport19 | sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b |'
             echo '| teleport-buildbox-centos7:teleport19-amd64 | sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf |'
             echo '| teleport-buildbox-centos7-assets:teleport19-amd64 | sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390 |'
+            echo '| teleport-buildbox-node:teleport19-amd64 (local alias of pinned teleport-buildbox) | sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b |'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build CentOS release buildbox images
-        env:
-          DOCKER_BUILDKIT: "1"
-          BUILDKIT_PROGRESS: plain
+      - name: Verify pinned local buildbox aliases
         run: |
           set -euo pipefail
           set -x
-          sampler_pid=
-          stop_sampler() { if [ -n "${sampler_pid:-}" ]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi; }
-          sample_resources() {
-            while :; do
-              echo "=== runner resource sample $(date -u +'%Y-%m-%dT%H:%M:%SZ') ==="
-              free -h
-              df -h "$GITHUB_WORKSPACE"
-              if [ -r /sys/fs/cgroup/memory.current ]; then printf 'cgroup memory.current: '; cat /sys/fs/cgroup/memory.current; fi
-              if [ -r /sys/fs/cgroup/memory.peak ]; then printf 'cgroup memory.peak: '; cat /sys/fs/cgroup/memory.peak; fi
-              ps -eo pid,comm,%cpu,%mem,rss --sort=-rss | sed -n '1,8p'
-              sleep 60
-            done
-          }
-          trap stop_sampler EXIT
-          sample_resources & sampler_pid=$!
-          # Reuse the published, digest-pinned CentOS assets. Avoid rebuilding
-          # the slow CentOS 7 yum groupinstall in build-centos7-assets.
-          make -C build.assets BUILDBOX_CENTOS7_ASSETS="$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" buildbox-centos7 buildbox-node
+          for image in "$BUILDBOX_BASE_LOCAL" "$BUILDBOX_CENTOS7_LOCAL" "$BUILDBOX_CENTOS7_ASSETS_LOCAL" "$BUILDBOX_NODE_LOCAL"; do
+            docker image inspect "$image" --format '{{.Id}}'
+          done
+          base_id=$(docker image inspect "$TELEPORT_BUILDBOX_BASE_PIN" --format '{{.Id}}')
+          centos7_id=$(docker image inspect "$TELEPORT_BUILDBOX_CENTOS7_PIN" --format '{{.Id}}')
+          assets_id=$(docker image inspect "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" --format '{{.Id}}')
+          test "$base_id" = "$(docker image inspect "$BUILDBOX_BASE_LOCAL" --format '{{.Id}}')"
+          test "$centos7_id" = "$(docker image inspect "$BUILDBOX_CENTOS7_LOCAL" --format '{{.Id}}')"
+          test "$assets_id" = "$(docker image inspect "$BUILDBOX_CENTOS7_ASSETS_LOCAL" --format '{{.Id}}')"
+          node_id=$(docker image inspect "$BUILDBOX_NODE_LOCAL" --format '{{.Id}}')
+          test "$base_id" = "$node_id"
+          docker run --rm "$BUILDBOX_NODE_LOCAL" node --version
+          docker run --rm "$BUILDBOX_NODE_LOCAL" pnpm --version
+          echo 'Verified each Makefile alias resolves to its pinned image ID; the node alias matches the pinned base and has node/pnpm.' >> "$GITHUB_STEP_SUMMARY"
       - name: Build the amd64 Teleport release
         env:
           DOCKER_BUILDKIT: "1"
@@ -141,4 +144,18 @@ jobs:
           }
           trap stop_sampler EXIT
           sample_resources & sampler_pid=$!
-          make -C build.assets BUILDBOX_CENTOS7_ASSETS="$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" release-amd64
+          skip_buildbox_makefile="$RUNNER_TEMP/skip-pinned-buildbox-builds.mk"
+          cat > "$skip_buildbox_makefile" <<'MAKE'
+          include $(CURDIR)/Makefile
+          .RECIPEPREFIX := >
+          .PHONY: buildbox-centos7 buildbox-node
+          buildbox-centos7 buildbox-node:
+          > @echo "Using preverified pinned buildbox image: $@"
+          MAKE
+          make_command="make -f $skip_buildbox_makefile"
+          make -C build.assets -f "$skip_buildbox_makefile" MAKE="$make_command" \
+            BUILDBOX="$BUILDBOX_BASE_LOCAL" \
+            BUILDBOX_CENTOS7="$BUILDBOX_CENTOS7_LOCAL" \
+            BUILDBOX_CENTOS7_ASSETS="$BUILDBOX_CENTOS7_ASSETS_LOCAL" \
+            BUILDBOX_NODE="$BUILDBOX_NODE_LOCAL" \
+            release-amd64
