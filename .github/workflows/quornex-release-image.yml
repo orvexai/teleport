@@ -53,6 +53,30 @@ jobs:
         run: |
           set -euo pipefail
           docker info
+      - name: Install Go 1.25.10 from the official archive
+        run: |
+          set -euo pipefail
+          archive=go1.25.10.linux-amd64.tar.gz
+          expected_sha256=42d4f7a32316aa66591eca7e89867256057a4264451aca10570a715b3637ba70
+          archive_path="$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 3 "https://go.dev/dl/$archive" --output "$archive_path"
+          printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum --check --strict -
+          tar -C "$RUNNER_TEMP" -xzf "$archive_path"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          {
+            echo '### Go toolchain integrity'
+            echo
+            printf 'Archive: %s\n' "$archive"
+            printf 'SHA-256: %s (official go.dev download metadata)\n' "$expected_sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify host Go architecture
+        run: |
+          set -euo pipefail
+          go version
+          go_arch=$(go env GOARCH)
+          echo "go env GOARCH=$go_arch"
+          test "$go_arch" = amd64
+          printf 'Verified host architecture: %s\n' "$go_arch" >> "$GITHUB_STEP_SUMMARY"
       - name: Pull digest-pinned upstream buildboxes
         run: |
           set -euo pipefail
