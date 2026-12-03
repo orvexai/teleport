@@ -149,7 +149,6 @@ jobs:
           skip_buildbox_makefile="$RUNNER_TEMP/skip-pinned-buildbox-builds.mk"
           make_shim="$RUNNER_TEMP/quornex-make"
           cat > "$skip_buildbox_makefile" <<MAKE
-          include \$(CURDIR)/Makefile
           .RECIPEPREFIX := >
           DOCKERFLAGS += -v $RUNNER_TEMP:$RUNNER_TEMP
           .PHONY: buildbox-centos7 buildbox-node
@@ -158,10 +157,10 @@ jobs:
           MAKE
           cat > "$make_shim" <<SH
           #!/bin/sh
-          exec /usr/bin/make -f "$skip_buildbox_makefile" "\$@"
+          exec /usr/bin/make -f Makefile -f "$skip_buildbox_makefile" "\$@"
           SH
           chmod +x "$make_shim"
-          make -C build.assets -f "$skip_buildbox_makefile" MAKE="$make_shim" \
+          make -C build.assets -f Makefile -f "$skip_buildbox_makefile" MAKE="$make_shim" \
             BUILDBOX="$BUILDBOX_BASE_LOCAL" \
             BUILDBOX_CENTOS7="$BUILDBOX_CENTOS7_LOCAL" \
             BUILDBOX_CENTOS7_ASSETS="$BUILDBOX_CENTOS7_ASSETS_LOCAL" \
