@@ -1,0 +1,94 @@
+name: Quornex release image
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - tekton/Dockerfile
+      - .github/workflows/quornex-release-image.yml
+  push:
+    branches: [master]
+    paths:
+      - tekton/Dockerfile
+      - .github/workflows/quornex-release-image.yml
+
+permissions: {}
+
+concurrency:
+  group: quornex-teleport-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  amd64-builder-canary:
+    # This job builds untrusted source on a self-hosted runner. Limit it to PRs
+    # from a branch in this repository; external forks never reach dind-runners.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: dind-runners
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Record runner baseline
+        run: |
+          set -euo pipefail
+          {
+            echo '### amd64 builder canary resources'
+            echo
+            echo 'Baseline:'
+            echo '```text'
+            date -u +'%Y-%m-%dT%H:%M:%SZ'
+            free -h
+            df -h "$GITHUB_WORKSPACE"
+            if [ -r /sys/fs/cgroup/memory.max ]; then
+              printf 'cgroup memory.max: '; cat /sys/fs/cgroup/memory.max
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the amd64 Teleport builder stage without cache
+        run: |
+          set -euo pipefail
+          metrics="$RUNNER_TEMP/teleport-canary-metrics.tsv"
+          stop_sampler() { kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; }
+          trap stop_sampler EXIT
+          (
+            while :; do
+              stamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+              current=unknown
+              peak=unknown
+              [ ! -r /sys/fs/cgroup/memory.current ] || current=$(cat /sys/fs/cgroup/memory.current)
+              [ ! -r /sys/fs/cgroup/memory.peak ] || peak=$(cat /sys/fs/cgroup/memory.peak)
+              free_bytes=$(df -PB1 "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')
+              printf '%s\t%s\t%s\t%s\n' "$stamp" "$current" "$peak" "$free_bytes" >> "$metrics"
+              sleep 2
+            done
+          ) &
+          sampler_pid=$!
+          source_date_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
+          docker buildx build --no-cache --platform linux/amd64 --target builder \
+            --build-arg TELEPORT_ARCH=amd64 \
+            --build-arg "SOURCE_DATE_EPOCH=$source_date_epoch" \
+            --progress=plain -f tekton/Dockerfile .
+          stop_sampler
+          trap - EXIT
+          python3 - "$metrics" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import sys
+
+          rows = [line.rstrip().split("\t") for line in open(sys.argv[1]) if line.strip()]
+          print("\nPeak resource samples (cgroup memory.current / memory.peak; minimum free workspace disk):")
+          if not rows:
+              raise SystemExit("no resource samples collected")
+          numeric = lambda value: int(value) if value.isdigit() else None
+          currents = [numeric(row[1]) for row in rows]
+          peaks = [numeric(row[2]) for row in rows]
+          disks = [numeric(row[3]) for row in rows]
+          print("- Peak sampled memory.current: " + (f"{max(v for v in currents if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in currents) else "unavailable"))
+          print("- Peak cgroup memory.peak: " + (f"{max(v for v in peaks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in peaks) else "unavailable"))
+          print("- Minimum free workspace disk: " + (f"{min(v for v in disks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in disks) else "unavailable"))
+          print(f"- Samples: {len(rows)} (2 second interval)")
+          print("- Detailed samples: `teleport-canary-metrics.tsv` in the workflow runner temp directory")
+          PY
