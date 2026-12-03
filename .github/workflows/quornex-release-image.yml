@@ -122,6 +122,24 @@ jobs:
           docker run --rm "$BUILDBOX_NODE_LOCAL" node --version
           docker run --rm "$BUILDBOX_NODE_LOCAL" pnpm --version
           echo 'Verified each Makefile alias resolves to its pinned image ID; the node alias matches the pinned base and has node/pnpm.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Seed local-only Git describe metadata
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          tag="quornex-ci-${GITHUB_RUN_ID}"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Refusing to reuse existing local tag $tag" >&2
+            exit 1
+          fi
+          git tag "$tag" "$head"
+          description=$(git describe --long --tags "$head")
+          printf 'Local-only tag: %s\nGit describe: %s\n' "$tag" "$description"
+          {
+            echo '### Git version metadata'
+            echo
+            printf 'Created local-only tag %s at checkout HEAD %s for the upstream git describe --long --tags build step. It is not pushed.\n' "$tag" "$head"
+            printf 'Resolved description: %s\n' "$description"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the amd64 Teleport release
         env:
           DOCKER_BUILDKIT: "1"
