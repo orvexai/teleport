@@ -5,12 +5,10 @@ on:
   pull_request:
     branches: [master]
     paths:
-      - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
   push:
     branches: [master]
     paths:
-      - tekton/Dockerfile
       - .github/workflows/quornex-release-image.yml
 
 permissions: {}
@@ -19,16 +17,20 @@ concurrency:
   group: quornex-teleport-image-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
+env:
+  TELEPORT_BUILDBOX_BASE_PIN: ghcr.io/gravitational/teleport-buildbox:teleport19@sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b
+  TELEPORT_BUILDBOX_CENTOS7_PIN: ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64@sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf
+  TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN: ghcr.io/gravitational/teleport-buildbox-centos7-assets:teleport19-amd64@sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390
+  BUILDBOX_BASE_LOCAL: ghcr.io/gravitational/teleport-buildbox:teleport19
+  BUILDBOX_CENTOS7_LOCAL: ghcr.io/gravitational/teleport-buildbox-centos7:teleport19-amd64
+  BUILDBOX_CENTOS7_ASSETS_LOCAL: ghcr.io/gravitational/teleport-buildbox-centos7-assets:teleport19-amd64
+  BUILDBOX_NODE_LOCAL: ghcr.io/gravitational/teleport-buildbox-node:teleport19-amd64
+
 jobs:
   amd64-builder-canary:
-    # This job builds untrusted source on a self-hosted runner. Limit it to PRs
-    # from a branch in this repository; external forks never reach dind-runners.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: dind-runners
-    timeout-minutes: 90
+    # Public, isolated runner pool only. This job has no secrets or write token.
+    runs-on: public-dind-runners
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -51,46 +53,132 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build the amd64 Teleport builder stage without cache
+      - name: Inspect Docker daemon
         run: |
           set -euo pipefail
-          metrics="$RUNNER_TEMP/teleport-canary-metrics.tsv"
-          stop_sampler() { kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; }
-          trap stop_sampler EXIT
-          (
+          docker info
+      - name: Install Go 1.25.10 from the official archive
+        run: |
+          set -euo pipefail
+          archive=go1.25.10.linux-amd64.tar.gz
+          expected_sha256=42d4f7a32316aa66591eca7e89867256057a4264451aca10570a715b3637ba70
+          archive_path="$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 3 "https://go.dev/dl/$archive" --output "$archive_path"
+          printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum --check --strict -
+          tar -C "$RUNNER_TEMP" -xzf "$archive_path"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          {
+            echo '### Go toolchain integrity'
+            echo
+            printf 'Archive: %s\n' "$archive"
+            printf 'SHA-256: %s (official go.dev download metadata)\n' "$expected_sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify host Go architecture
+        run: |
+          set -euo pipefail
+          go version
+          go_arch=$(go env GOARCH)
+          echo "go env GOARCH=$go_arch"
+          test "$go_arch" = amd64
+          printf 'Verified host architecture: %s\n' "$go_arch" >> "$GITHUB_STEP_SUMMARY"
+      - name: Pull digest-pinned upstream buildboxes
+        run: |
+          set -euo pipefail
+          set -x
+          docker pull "$TELEPORT_BUILDBOX_BASE_PIN"
+          docker pull "$TELEPORT_BUILDBOX_CENTOS7_PIN"
+          docker pull "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN"
+          docker tag "$TELEPORT_BUILDBOX_BASE_PIN" "$BUILDBOX_BASE_LOCAL"
+          docker tag "$TELEPORT_BUILDBOX_CENTOS7_PIN" "$BUILDBOX_CENTOS7_LOCAL"
+          docker tag "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" "$BUILDBOX_CENTOS7_ASSETS_LOCAL"
+          # The pinned general buildbox includes Node and pnpm, which webassets
+          # needs; alias it to the Makefile's architecture-specific node name.
+          docker tag "$TELEPORT_BUILDBOX_BASE_PIN" "$BUILDBOX_NODE_LOCAL"
+          {
+            echo '### Digest-pinned upstream buildbox inputs'
+            echo
+            echo '| Makefile image name | Pulled pin |'
+            echo '|---|---|'
+            echo '| teleport-buildbox:teleport19 | sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b |'
+            echo '| teleport-buildbox-centos7:teleport19-amd64 | sha256:bc8302f2b0de899433ce0d5f05cb7642fa998ed80f76203c450ff7f4f263b0cf |'
+            echo '| teleport-buildbox-centos7-assets:teleport19-amd64 | sha256:cc0ab6ad970921c8d7646f6f6a724b9bf27fa3265fd7af61abbc1a19cd31a390 |'
+            echo '| teleport-buildbox-node:teleport19-amd64 (local alias of pinned teleport-buildbox) | sha256:a14ee59e35cb1d951b5789dc0b91ea310e16d92e802acb6c8daeb6f5c23e364b |'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify pinned local buildbox aliases
+        run: |
+          set -euo pipefail
+          set -x
+          for image in "$BUILDBOX_BASE_LOCAL" "$BUILDBOX_CENTOS7_LOCAL" "$BUILDBOX_CENTOS7_ASSETS_LOCAL" "$BUILDBOX_NODE_LOCAL"; do
+            docker image inspect "$image" --format '{{.Id}}'
+          done
+          base_id=$(docker image inspect "$TELEPORT_BUILDBOX_BASE_PIN" --format '{{.Id}}')
+          centos7_id=$(docker image inspect "$TELEPORT_BUILDBOX_CENTOS7_PIN" --format '{{.Id}}')
+          assets_id=$(docker image inspect "$TELEPORT_BUILDBOX_CENTOS7_ASSETS_PIN" --format '{{.Id}}')
+          test "$base_id" = "$(docker image inspect "$BUILDBOX_BASE_LOCAL" --format '{{.Id}}')"
+          test "$centos7_id" = "$(docker image inspect "$BUILDBOX_CENTOS7_LOCAL" --format '{{.Id}}')"
+          test "$assets_id" = "$(docker image inspect "$BUILDBOX_CENTOS7_ASSETS_LOCAL" --format '{{.Id}}')"
+          node_id=$(docker image inspect "$BUILDBOX_NODE_LOCAL" --format '{{.Id}}')
+          test "$base_id" = "$node_id"
+          docker run --rm "$BUILDBOX_NODE_LOCAL" node --version
+          docker run --rm "$BUILDBOX_NODE_LOCAL" pnpm --version
+          echo 'Verified each Makefile alias resolves to its pinned image ID; the node alias matches the pinned base and has node/pnpm.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Seed local-only Git describe metadata
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          tag="quornex-ci-${GITHUB_RUN_ID}"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Refusing to reuse existing local tag $tag" >&2
+            exit 1
+          fi
+          git tag "$tag" "$head"
+          description=$(git describe --long --tags "$head")
+          printf 'Local-only tag: %s\nGit describe: %s\n' "$tag" "$description"
+          {
+            echo '### Git version metadata'
+            echo
+            printf 'Created local-only tag %s at checkout HEAD %s for the upstream git describe --long --tags build step. It is not pushed.\n' "$tag" "$head"
+            printf 'Resolved description: %s\n' "$description"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the amd64 Teleport release
+        env:
+          DOCKER_BUILDKIT: "1"
+          BUILDKIT_PROGRESS: plain
+          GOCACHE: ${{ runner.temp }}/go-cache
+        run: |
+          set -euo pipefail
+          set -x
+          mkdir -p "$GOCACHE"
+          sampler_pid=
+          stop_sampler() { if [ -n "${sampler_pid:-}" ]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi; }
+          sample_resources() {
             while :; do
-              stamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-              current=unknown
-              peak=unknown
-              [ ! -r /sys/fs/cgroup/memory.current ] || current=$(cat /sys/fs/cgroup/memory.current)
-              [ ! -r /sys/fs/cgroup/memory.peak ] || peak=$(cat /sys/fs/cgroup/memory.peak)
-              free_bytes=$(df -PB1 "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')
-              printf '%s\t%s\t%s\t%s\n' "$stamp" "$current" "$peak" "$free_bytes" >> "$metrics"
-              sleep 2
+              echo "=== runner resource sample $(date -u +'%Y-%m-%dT%H:%M:%SZ') ==="
+              free -h
+              df -h "$GITHUB_WORKSPACE"
+              if [ -r /sys/fs/cgroup/memory.current ]; then printf 'cgroup memory.current: '; cat /sys/fs/cgroup/memory.current; fi
+              if [ -r /sys/fs/cgroup/memory.peak ]; then printf 'cgroup memory.peak: '; cat /sys/fs/cgroup/memory.peak; fi
+              ps -eo pid,comm,%cpu,%mem,rss --sort=-rss | sed -n '1,8p'
+              sleep 60
             done
-          ) &
-          sampler_pid=$!
-          source_date_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
-          docker buildx build --no-cache --platform linux/amd64 --target builder \
-            --build-arg TELEPORT_ARCH=amd64 \
-            --build-arg "SOURCE_DATE_EPOCH=$source_date_epoch" \
-            --progress=plain -f tekton/Dockerfile .
-          stop_sampler
-          trap - EXIT
-          python3 - "$metrics" <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import sys
-
-          rows = [line.rstrip().split("\t") for line in open(sys.argv[1]) if line.strip()]
-          print("\nPeak resource samples (cgroup memory.current / memory.peak; minimum free workspace disk):")
-          if not rows:
-              raise SystemExit("no resource samples collected")
-          numeric = lambda value: int(value) if value.isdigit() else None
-          currents = [numeric(row[1]) for row in rows]
-          peaks = [numeric(row[2]) for row in rows]
-          disks = [numeric(row[3]) for row in rows]
-          print("- Peak sampled memory.current: " + (f"{max(v for v in currents if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in currents) else "unavailable"))
-          print("- Peak cgroup memory.peak: " + (f"{max(v for v in peaks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in peaks) else "unavailable"))
-          print("- Minimum free workspace disk: " + (f"{min(v for v in disks if v is not None) / 1024**3:.2f} GiB" if any(v is not None for v in disks) else "unavailable"))
-          print(f"- Samples: {len(rows)} (2 second interval)")
-          print("- Detailed samples: `teleport-canary-metrics.tsv` in the workflow runner temp directory")
-          PY
+          }
+          trap stop_sampler EXIT
+          sample_resources & sampler_pid=$!
+          skip_buildbox_makefile="$RUNNER_TEMP/skip-pinned-buildbox-builds.mk"
+          make_shim="$RUNNER_TEMP/quornex-make"
+          cat > "$skip_buildbox_makefile" <<MAKE
+          DOCKERFLAGS += -v $RUNNER_TEMP:$RUNNER_TEMP
+          .PHONY: buildbox-centos7 buildbox-node
+          buildbox-centos7 buildbox-node: ;
+          MAKE
+          cat > "$make_shim" <<SH
+          #!/bin/sh
+          exec /usr/bin/make -f Makefile -f "$skip_buildbox_makefile" "\$@"
+          SH
+          chmod +x "$make_shim"
+          make -C build.assets -f Makefile -f "$skip_buildbox_makefile" MAKE="$make_shim" \
+            BUILDBOX="$BUILDBOX_BASE_LOCAL" \
+            BUILDBOX_CENTOS7="$BUILDBOX_CENTOS7_LOCAL" \
+            BUILDBOX_CENTOS7_ASSETS="$BUILDBOX_CENTOS7_ASSETS_LOCAL" \
+            BUILDBOX_NODE="$BUILDBOX_NODE_LOCAL" \
+            release-amd64
