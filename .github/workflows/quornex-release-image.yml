@@ -167,11 +167,9 @@ jobs:
           skip_buildbox_makefile="$RUNNER_TEMP/skip-pinned-buildbox-builds.mk"
           make_shim="$RUNNER_TEMP/quornex-make"
           cat > "$skip_buildbox_makefile" <<MAKE
-          .RECIPEPREFIX := >
           DOCKERFLAGS += -v $RUNNER_TEMP:$RUNNER_TEMP
           .PHONY: buildbox-centos7 buildbox-node
-          buildbox-centos7 buildbox-node:
-          > @echo "Using preverified pinned buildbox image: \$@"
+          buildbox-centos7 buildbox-node: ;
           MAKE
           cat > "$make_shim" <<SH
           #!/bin/sh
